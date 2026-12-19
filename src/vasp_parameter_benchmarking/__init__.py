@@ -20,4 +20,4 @@ Sibling tool: ``vasp-core-benchmarking`` varies the SLURM parallel layout
 the opposite - it leaves submit.sl untouched and varies INCAR/KPOINTS.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
