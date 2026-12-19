@@ -7,6 +7,11 @@ For every config directory under ``--root`` with a usable OUTCAR this records:
   * the peak force on any ion (an optional accuracy check);
   * the mean & std-dev per-electronic-step wall time (cost), with the first
     ``--skip-steps`` warm-up steps dropped;
+  * electronic steps per core-hour, ``3600 / (step time x total cores)``: how
+    much work each core-hour buys. The total cores (MPI ranks x OpenMP threads)
+    come from the OUTCAR header; a VASP 5 OUTCAR gives only the MPI ranks, so
+    there the threads come from the folder's submit.sl (see
+    :func:`requested_cpus_per_task`);
   * SLURM utilisation (elapsed, CPU utilisation, peak memory) unless
     ``--no-sacct``.
 
@@ -17,13 +22,17 @@ value (or leave it on "All values" to plot every combination as a colour-coded
 series). For the current selection it shows:
 
   * **Energy** - the final total energy ``energy(sigma->0)`` (eV);
-  * **Cost** - mean wall time per electronic step.
+  * **Cost** - mean wall time per electronic step;
+  * **Electronic steps per core-hour** - how many electronic steps each
+    core-hour buys.
 
-Controls at the top of the page drive both panels.
+Controls at the top of the page drive every panel. The cost and steps per
+core-hour panels each have a tick box, and are hidden until it is selected.
 """
 
 from __future__ import annotations
 
+import re
 import statistics
 from pathlib import Path
 
@@ -32,11 +41,13 @@ from tqdm import tqdm
 
 from . import index as index_mod
 from . import sacct
+from .generate import SUBMIT_NAME
 from .outcar import (
     final_energy,
     max_force,
     oszicar_final_e0,
     parse_loop_times,
+    parse_outcar_header,
 )
 from .parameters import (
     KPOINTS,
@@ -68,6 +79,29 @@ def load_specs(root_dir: Path, parameters_file: str | None = None) -> tuple[list
     return specs, settings
 
 
+# "#SBATCH --cpus-per-task=4", "#SBATCH --cpus-per-task 4" or "#SBATCH -c 4".
+_CPUS_PER_TASK_RE = re.compile(r"^#SBATCH\s+(?:--cpus-per-task(?:=|\s+)|-c\s*)(\d+)\b")
+
+
+def requested_cpus_per_task(run_dir: Path) -> int:
+    """The CPUs per MPI rank (OpenMP threads) this run asked SLURM for.
+
+    Used when the OUTCAR does not report threads per rank (VASP 5, or a VASP 6
+    build without OpenMP). Read from ``--cpus-per-task`` in the folder's
+    ``submit.sl``, else SLURM's default of 1.
+    """
+    script = run_dir / SUBMIT_NAME
+    if script.is_file():
+        for line in script.read_text(errors="replace").splitlines():
+            line = line.strip()
+            if line and not line.startswith("#"):
+                break  # SLURM reads no #SBATCH lines after the first command
+            match = _CPUS_PER_TASK_RE.match(line)
+            if match:
+                return int(match.group(1))
+    return 1
+
+
 def collect_run(
     run_dir: Path, specs: list[ParamSpec], use_sacct: bool, skip_steps: int = 5
 ) -> dict | None:
@@ -91,13 +125,32 @@ def collect_run(
     loop_mean = statistics.fmean(steady) if steady else None
     loop_std = statistics.pstdev(steady) if len(steady) > 1 else (0.0 if steady else None)
 
+    # The cores the run used: MPI ranks from the OUTCAR header, times the OpenMP
+    # threads per rank (from submit.sl when the OUTCAR does not report them).
+    header = parse_outcar_header(outcar) if outcar.is_file() else None
+    ntasks = cpus_per_task = total_cores = None
+    if header is not None:
+        ntasks, cpus_per_task, _nodes = header
+        if cpus_per_task is None:
+            cpus_per_task = requested_cpus_per_task(run_dir)
+        total_cores = ntasks * cpus_per_task
+
     row: dict = {
         "config": run_dir.name,
         "energy_eV": energy,
         "max_force_eV_per_A": fmax,
+        "ntasks": ntasks,
+        "cpus_per_task": cpus_per_task,
+        "total_cores": total_cores,
         "n_electronic_steps": len(loops),
         "loop_real_mean_s": loop_mean,
         "loop_real_std_s": loop_std,
+        # Work per unit of allocation: electronic steps per core-hour. Unlike
+        # the time per step, it stays comparable if folders ran on different
+        # numbers of cores.
+        "steps_per_core_hour": (
+            3600.0 / (loop_mean * total_cores) if loop_mean and total_cores else None
+        ),
         "elapsed_s": None,
         "cpu_utilisation_pct": None,
         "max_memory_utilisation_gb": None,
@@ -130,10 +183,10 @@ def _figure_payload(df: pd.DataFrame, specs: list[ParamSpec]) -> dict:
     """Build the JSON payload the in-page JavaScript uses to draw the plots.
 
     The payload carries one record per usable run (its swept-parameter values,
-    total energy and per-step cost) plus per-parameter metadata (display title,
-    the ordered list of swept values, and whether the values are numeric). The
-    browser uses this to redraw both panels as the controls change, so no
-    server is needed.
+    total energy, per-step cost and electronic steps per core-hour) plus
+    per-parameter metadata (display title, the ordered list of swept values, and
+    whether the values are numeric). The browser uses this to redraw the panels
+    as the controls change, so no server is needed.
     """
     params = []
     for spec in specs:
@@ -169,6 +222,7 @@ def _figure_payload(df: pd.DataFrame, specs: list[ParamSpec]) -> dict:
                 "config": str(r["config"]),
                 "energy": _num(r.get("energy_eV")),
                 "cost": _num(r.get("loop_real_mean_s")),
+                "stepsPerCoreHour": _num(r.get("steps_per_core_hour")),
                 "vals": vals,
                 "nums": nums,
             }
@@ -177,7 +231,7 @@ def _figure_payload(df: pd.DataFrame, specs: list[ParamSpec]) -> dict:
     return {"params": params, "records": records, "palette": PALETTE}
 
 
-# Browser-side application: builds the controls and redraws both panels with
+# Browser-side application: builds the controls and redraws the panels with
 # Plotly whenever the x-axis parameter or any "constant" selector changes. Kept
 # as a plain string (not an f-string) so its braces are not Python format chars.
 _REPORT_JS = r"""
@@ -226,7 +280,8 @@ function buildControls() {
     bar.appendChild(field);
   });
 
-  // tick box: the cost panel is hidden unless this is selected
+  // tick boxes: the cost and steps-per-core-hour panels are each hidden unless
+  // their box is selected
   const costBox = el("input", { type: "checkbox", id: "showCost" });
   const costField = el("div", { class: "vpb-field" }, [
     el("label", { class: "vpb-checkline" }, [
@@ -234,11 +289,19 @@ function buildControls() {
     ]),
   ]);
   bar.appendChild(costField);
+  const stepsBox = el("input", { type: "checkbox", id: "showSteps" });
+  const stepsField = el("div", { class: "vpb-field" }, [
+    el("label", { class: "vpb-checkline" }, [
+      stepsBox, " show electronic steps per core-hour",
+    ]),
+  ]);
+  bar.appendChild(stepsField);
 
   document.getElementById("xsel").addEventListener("change", redraw);
   P.params.forEach(p =>
     document.getElementById("const_" + p.key).addEventListener("change", redraw));
   costBox.addEventListener("change", redraw);
+  stepsBox.addEventListener("change", redraw);
 }
 
 function xOf(rec, key) {
@@ -291,6 +354,7 @@ function redraw() {
 
   const energyTraces = [];
   const costTraces = [];
+  const stepsTraces = [];
   labels.forEach((label, gi) => {
     const g = groups.get(label).slice().sort((a, b) => xOf(a, xKey) - xOf(b, xKey));
     const color = P.palette[gi % P.palette.length];
@@ -314,6 +378,11 @@ function redraw() {
       hovertemplate: xKey + " = %{text}<br>time/step = %{y:.4g} s" +
         "<br>folder %{customdata}<extra>" + label + "</extra>",
     }));
+    stepsTraces.push(Object.assign({}, common, {
+      y: g.map(r => r.stepsPerCoreHour), showlegend: false,
+      hovertemplate: xKey + " = %{text}<br>steps/core-hour = %{y:.4g}" +
+        "<br>folder %{customdata}<extra>" + label + "</extra>",
+    }));
   });
 
   const FONT = { family: "Helvetica Neue, Helvetica, Arial, sans-serif", size: 12, color: "#333" };
@@ -333,20 +402,28 @@ function redraw() {
     title: { text: "Cost per electronic step", x: 0.5, xanchor: "center", font: { size: 16 } },
     xaxis: xaxis, yaxis: { title: { text: "time / electronic step (s)" }, rangemode: "tozero" },
   });
+  const stepsLayout = Object.assign({}, baseLayout, {
+    title: { text: "Electronic steps per core-hour", x: 0.5, xanchor: "center", font: { size: 16 } },
+    xaxis: xaxis, yaxis: { title: { text: "electronic steps / core-hour" }, rangemode: "tozero" },
+  });
   const opts = { responsive: true, displaylogo: false };
 
-  // The cost panel sits beneath the energy panel and only exists while its
-  // tick box is selected.
-  const showCost = document.getElementById("showCost").checked;
-  const costDiv = document.getElementById("plotCost");
-  costDiv.style.display = showCost ? "" : "none";
-
   Plotly.react("plotEnergy", energyTraces, energyLayout, opts);
-  if (showCost) {
-    Plotly.react("plotCost", costTraces, costLayout, opts);
-  } else if (costDiv.data) {
-    Plotly.purge(costDiv);
+
+  // The cost and steps-per-core-hour panels sit beneath the energy panel, and
+  // each only exists while its tick box is selected.
+  function optionalPanel(divId, boxId, traces, layout) {
+    const show = document.getElementById(boxId).checked;
+    const div = document.getElementById(divId);
+    div.style.display = show ? "" : "none";
+    if (show) {
+      Plotly.react(divId, traces, layout, opts);
+    } else if (div.data) {
+      Plotly.purge(div);
+    }
   }
+  optionalPanel("plotCost", "showCost", costTraces, costLayout);
+  optionalPanel("plotSteps", "showSteps", stepsTraces, stepsLayout);
 }
 
 buildControls();
@@ -369,7 +446,7 @@ h1 { font-size: 20px; font-weight: 600; text-align: center; margin: 0 0 18px; }
   color: #333; font-weight: 400; padding: 6px 0; cursor: pointer; }
 .vpb-checkline input { width: 15px; height: 15px; cursor: pointer; }
 #plots { display: flex; flex-direction: column; gap: 16px; max-width: 1100px; margin: 0 auto; }
-#plotEnergy, #plotCost { width: 100%; height: 520px; }
+#plotEnergy, #plotCost, #plotSteps { width: 100%; height: 520px; }
 """
 
 
@@ -389,7 +466,8 @@ def write_html(df: pd.DataFrame, specs: list[ParamSpec], out_path: Path) -> None
         "</head>\n<body>\n"
         "<h1>VASP parameter benchmarking &#8226; energy &amp; cost</h1>\n"
         "<div id='controls'></div>\n"
-        "<div id='plots'><div id='plotEnergy'></div><div id='plotCost'></div></div>\n"
+        "<div id='plots'><div id='plotEnergy'></div><div id='plotCost'></div>"
+        "<div id='plotSteps'></div></div>\n"
         f"<script>window.__REPORT_PAYLOAD__ = {json.dumps(payload)};</script>\n"
         f"<script>{_REPORT_JS}</script>\n"
         "</body>\n</html>\n"

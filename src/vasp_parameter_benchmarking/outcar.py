@@ -4,7 +4,9 @@ What this tool compares is *convergence vs cost*, so it pulls out:
 
   * the final total energy ``energy(sigma->0)`` (the convergence target);
   * the peak force on any ion in the last ionic step (an optional accuracy check);
-  * per-electronic-step wall times from ``LOOP:`` lines (the cost metric).
+  * per-electronic-step wall times from ``LOOP:`` lines (the cost metric);
+  * the parallel layout from the header line, which gives the cores a run used
+    for its electronic steps per core-hour (see :func:`parse_outcar_header`).
 
 OSZICAR's final ``E0=`` is used as a fallback energy if the OUTCAR one is absent.
 """
@@ -25,6 +27,45 @@ _LOOP_RE = re.compile(
 
 # OSZICAR step line: "   1 F= -.234E+02 E0= -.234E+02 d E =..."
 _E0_RE = re.compile(r"E0=\s*(-?\.?\d+\.?\d*(?:[eE][+-]?\d+)?)")
+
+# VASP 6: "running    8 mpi-ranks, with    4 threads/rank, on    1 nodes".
+# A VASP 6 build without OpenMP leaves out the threads part:
+#         "running    8 mpi-ranks, on    1 nodes".
+_HEADER_V6_RE = re.compile(
+    r"running\s+(\d+)\s+mpi-ranks,(?:\s+with\s+(\d+)\s+threads/rank,)?\s+on\s+(\d+)\s+nodes"
+)
+
+# VASP 5 (5.4.4): "running on  120 total cores". Despite the wording, the number
+# is the count of MPI ranks: a 10-rank x 12-CPU job prints "running on 10 total
+# cores". VASP 5 reports neither the threads per rank nor the node count.
+_HEADER_V5_RE = re.compile(r"running on\s+(\d+)\s+total cores")
+
+# The header line sits in the first few lines of the OUTCAR, and OUTCARs can be
+# hundreds of MB, so only the start of the file is read for it.
+_HEAD_BYTES = 256_000
+
+
+def parse_outcar_header(path: str | Path) -> tuple[int, int | None, int | None] | None:
+    """Return ``(ntasks, cpus_per_task, nodes)`` from the OUTCAR header.
+
+    ``ntasks`` is the number of MPI ranks VASP ran with. ``cpus_per_task`` (the
+    OpenMP threads per rank) and ``nodes`` are None when the OUTCAR does not
+    report them: VASP 5 reports neither, and a VASP 6 build without OpenMP
+    leaves out the threads. The caller fills in a missing ``cpus_per_task``
+    from the job's submit script.
+
+    Returns ``None`` if the header line is absent (e.g. a truncated/empty file).
+    """
+    with open(path, "rb") as fh:
+        text = fh.read(_HEAD_BYTES).decode(errors="replace")
+    match = _HEADER_V6_RE.search(text)
+    if match:
+        ntasks, threads, nodes = match.groups()
+        return int(ntasks), int(threads) if threads else None, int(nodes)
+    match = _HEADER_V5_RE.search(text)
+    if match:
+        return int(match.group(1)), None, None
+    return None
 
 
 def final_energy(path: str | Path) -> float | None:

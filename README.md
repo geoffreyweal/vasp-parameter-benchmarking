@@ -273,16 +273,25 @@ For every usable run this collects:
   an optional accuracy check.
 - Cost — mean and std-dev of the per-electronic-step `LOOP: … real time`, after
   dropping the leading warm-up steps (see `--skip-steps` below).
+- Electronic steps per core-hour — `3600 / (step time × total cores)`
+  (`steps_per_core_hour`): the cost in allocation terms, i.e. how many electronic
+  steps one core-hour buys. Total cores = MPI ranks × OpenMP threads, read from
+  the OUTCAR header (a VASP 5 OUTCAR gives only the MPI ranks, so there the
+  threads come from `--cpus-per-task` in the folder's `submit.sl`, default 1);
+  `results.csv` records them as `ntasks`, `cpus_per_task` and `total_cores`.
+  Unlike the time per step, it stays comparable if some folders ran on a
+  different number of cores.
 - SLURM utilisation — elapsed time and peak memory via `sacct --json` (left blank
   with `--no-sacct`).
 
-> `--skip-steps` controls the cost figure. VASP writes the wall time of each
+> `--skip-steps` controls the cost figure, and so the steps per core-hour worked
+> out from it. VASP writes the wall time of each
 > electronic (SCF) step to the OUTCAR, and the cost is the average of those
 > per-step times. The first few steps are usually slower than the rest because of
 > one-off start-up work, so `--skip-steps` drops that many leading steps before
 > averaging (default 5), giving a number closer to the steady-state cost per step.
-> If a run is too short to have any steps left after the drop, its cost is left
-> blank, but its energy is still kept.
+> If a run is too short to have any steps left after the drop, its cost and
+> steps per core-hour are left blank, but its energy is still kept.
 
 Outputs go to `report/` (change with `--out`):
 
@@ -300,9 +309,12 @@ along the top:
 - a "show cost per electronic step" tick box: selecting it adds the Cost panel
   (mean wall time per electronic step, s) beneath the energy panel; it is hidden
   by default.
+- a "show electronic steps per core-hour" tick box: selecting it adds a panel of
+  electronic steps per core-hour beneath the others; it is hidden by default.
 
 Find where the energy stops changing as the x-axis parameter increases, then tick
-the cost box to see what each step up costs.
+the cost box to see what each step up costs, or the steps per core-hour box to see
+the same in allocation terms.
 
 ## Optional — `clean`: reclaim disk space
 
